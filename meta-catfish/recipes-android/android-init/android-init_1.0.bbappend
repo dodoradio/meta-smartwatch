@@ -11,3 +11,8 @@ do_install:append:catfish() {
 }
 
 FILES:${PN}:append:catfish = " /nonplat* /plat* /default.prop"
+SRC_URI:append:catfish = " file://catshark-radio-prepare.sh"
+do_install:append:catfish() {
+    install -m 0644 ${UNPACKDIR}/catshark-radio-prepare.sh ${D}/catshark-radio-prepare.sh
+}
+FILES:${PN}:append:catfish = " /catshark-radio-prepare.sh"

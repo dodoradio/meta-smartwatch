@@ -1,3 +1,5 @@
+import /vendor/etc/init/rild.legacy.rc
+
 on init
     write /sys/devices/platform/soc/4080000.qcom,mss/subsys2/restart_level "RELATED"
     write /sys/kernel/boot_adsp/boot 1
@@ -37,6 +39,7 @@ on init
 
     class_start core
     class_start hal
+    start catshark-radio-prepare
 
 service rmt_storage /vendor/bin/rmt_storage
     class core
@@ -53,4 +56,25 @@ service lhd /vendor/bin/lhd /vendor/etc/lhd.conf
 # GPS use special version of gps.xml for 4774 to work with LHD
 service gpsd /vendor/bin/gpsd -c /vendor/etc/gps.xml
     class core
+    disabled
+
+# Development-only: assumes Catshark vendor firmware and modem partition.
+# Start named services rather than every Android main/late_start service.
+service catshark-radio-prepare /system/bin/sh /catshark-radio-prepare.sh
+    user root
+    group root radio
+    disabled
+    oneshot
+
+on property:sys.catshark.radio_ready=1
+    start vendor.qmuxd
+    start ril-daemon
+    start vendor.netmgrd
+
+service vendor.qmuxd /vendor/bin/qmuxd
+    user root
+    group radio audio bluetooth gps nfc diag
+    disabled
+
+service vendor.netmgrd /vendor/bin/netmgrd
     disabled
