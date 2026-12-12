@@ -1,0 +1,21 @@
+name: Catshark LPA host tests
+on:
+  push:
+    paths:
+      - 'meta-catfish/recipes-connectivity/catshark-lpa-dev/**'
+      - '.github/workflows/catshark-lpa-host-tests.yml'
+  pull_request:
+    paths:
+      - 'meta-catfish/recipes-connectivity/catshark-lpa-dev/**'
+      - '.github/workflows/catshark-lpa-host-tests.yml'
+permissions:
+  contents: read
+jobs:
+  host-tests:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install host test dependencies
+        run: sudo apt-get update && sudo apt-get install -y gcc libcurl4-openssl-dev openssl python3
+      - name: Test decoder and HTTPS bridge against loopback mock
+        run: python3 meta-catfish/recipes-connectivity/catshark-lpa-dev/files/run-host-tests.py
