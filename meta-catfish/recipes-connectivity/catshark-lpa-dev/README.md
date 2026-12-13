@@ -1,9 +1,10 @@
 # Catshark LPA development bridge
 
 This experimental CLI owns Qualcomm LPA 1.0 response/indication callbacks and
-forwards modem HTTP requests to one explicitly allowed HTTPS host. It does not
-initiate downloads, enable/disable/delete profiles, reset the eUICC, or send
-consent. The separate `catshark-lpa-probe` remains the read-only EID/profile
+forwards modem HTTP requests to one explicitly allowed HTTPS host. `listen`
+remains passive. The explicit `download` command implements installation and
+interactive consent, but sends no enable, disable, delete or eUICC reset request.
+The separate `catshark-lpa-probe` remains the read-only EID/profile
 diagnostic. Neither tool is a production eSIM manager.
 
 The live IUimLpa interface hash matched the reference definitions:
@@ -38,7 +39,7 @@ credentials, plain HTTP and requests to another host are rejected. No ambient
 HTTP proxy is used. HTTP 200 maps to vendor success; other status codes and
 transport errors return failure with no partial response body. These mappings
 are development policy and need confirmation during real provisioning.
-Consent/progress callbacks are reported but never acted on. URLs, activation
+In passive mode consent/progress callbacks are reported but never acted on. URLs, activation
 codes, headers, EIDs, profile names and payloads are not logged.
 
 ## Local tests
@@ -108,4 +109,82 @@ Repeat with `/error failure`, `/redirect failure`, an untrusted CA (mode
 `failure`), and a mismatched certificate hostname (mode `failure`). Use fresh
 processes per test. Modes `wrong-ack` and `no-ack` on `/ok` must make the bridge
 exit nonzero, immediately or after the acknowledgement deadline respectively.
-No profile or consent operation exists in this fake service.
+This fake service never contacts the real modem or eUICC.
+
+## Profile download and consent (r3; mock gate passed)
+
+The new command must be tested with `mock-download` before any real activation
+code is used. No real profile was downloaded during implementation. Do not
+interpret the r2 HTTP test results above as proof of r3 provisioning.
+
+The operator runs the real command in an interactive terminal as root:
+
+```sh
+catshark-lpa-dev download server.example /path/to/trusted-ca.pem /run/activation-code
+# Append a confirmation-code file if required.
+```
+
+Code files must be regular files owned by the effective user, with no group or
+other permissions (normally root-owned mode 0600 for sudo execution). Symlinks
+and nonregular files are rejected. A file contains the code verbatim, optionally
+ending in one Unix newline. The CLI does not normalize QR strings. Printable ASCII
+inputs are capped at 255 bytes; the reference QMI activation-code limit is
+256 bytes including NUL. Codes are never accepted in argv or logged and are
+cleared from the CLI's buffers after the add-profile request is sent. The watch
+clock must be correct for the real server's TLS certificate.
+
+The CLI reads the initial inventory, sends ADD_PROFILE, and processes HTTPS and
+progress callbacks. When the modem requests consent it displays the reported
+policy restrictions and asks the operator to type `yes`. Anything else, EOF,
+or terminal failure declines. Input queued before the question is discarded.
+Unknown policy bits fail closed. Successful consent acknowledgement is not
+installation success. The CLI requires an accepted add-profile request,
+installation-complete indication, completed HTTP acknowledgements and an
+increased final profile count before reporting success. No enable request is
+sent. Confirmation-required errors stop without automatically resubmitting.
+
+Ctrl-C/SIGTERM never claims to cancel a download. If consent is awaiting input,
+the CLI sends a decline; otherwise it disconnects and reports unknown outcome.
+The modem may continue working. Inspect inventory before any retry. The overall
+deadline is ten minutes; inventory/consent responses and HTTP acknowledgements
+have separate deadlines. The tool does not automatically retry a potentially
+consumed activation code or delete partial installation state.
+
+### Mock download gate
+
+Use only the literal synthetic code `mock-activation` in a private file, and
+optionally `mock-confirmation` in a second file. Run the fake peer with one of
+these modes: `download-success`, `download-deny`, `download-fail`,
+`download-no-consent`, `download-progress-first`,
+`download-confirmation-required`, or `download-inventory-unchanged`.
+
+```sh
+catshark-lpa-mock https://localhost:8443/ok download-success
+CATSHARK_LPA_MOCK_CONSENT=yes catshark-lpa-dev mock-download localhost /tmp/mock.pem /run/mock-code
+```
+
+The test-only environment decision accepts `yes` or `no`, and is consulted only
+by `mock-download`, which can connect only to `CatsharkLpaMock`. It has no effect
+on real `download`, which always requires a terminal. Without this environment
+setting, mock mode also prompts interactively; use that path to test literal
+`yes`, decline and EOF without changing a real profile. Start fresh processes
+per case. Mock inventory is zero before ADD and one inactive synthetic profile
+after installation. The fake peer rejects any enable/delete/reset request.
+
+The host suite also checks ordering of add/installation responses, explicit
+consent, declined/failed consent, wrong and duplicate tokens, failed downloads,
+unchanged inventory, invalid progress, policy bits and private code-file input.
+On 2026-12-13 Dodo's r3 build passed all twelve isolated on-watch cases:
+approval, denial, add rejection, confirmation-required response, operation
+without a consent request, installation-before-add-response ordering,
+unchanged inventory rejection, optional confirmation-file input, terminal
+`yes`, terminal `no`, empty input and terminal EOF. Successful cases exited
+zero; refusal exited 3; other rejected cases exited 1. The fake peer checked
+the request sequence and synthetic code values and exposed no enable operation.
+Together with the 50 passing host tests this verifies the mock gate, including
+the actual terminal input path. The real eUICC still reported zero profiles;
+rild/oFono remained healthy and /ril_0 stayed present. Temporary inputs, fake
+peers, mock servers and SSH forwarding were cleaned up. Intermittent SSH banner
+timeouts affected test startup only; those cases were retried before running
+the CLI. No real activation code or carrier profile was used. Real modem
+download, server compatibility and native consent behavior remain unproven.

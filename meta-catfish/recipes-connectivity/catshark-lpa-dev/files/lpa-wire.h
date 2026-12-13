@@ -17,6 +17,20 @@ typedef struct {
     LpaString url;
 } LpaWireHttp;
 typedef struct { uint32_t status, cause; int32_t progress; uint32_t policy; uint8_t consent; uint8_t pad[3]; } LpaProgress;
+typedef struct { uint32_t operation; LpaString address; } LpaServerRequest;
+typedef struct {
+    uint32_t event;
+    LpaString activation, confirmation, nickname;
+    LpaVector iccid;
+    int32_t reset_mask;
+    uint8_t user_ok;
+    LpaServerRequest server;
+} LpaUserRequest;
+typedef struct {
+    uint32_t event, result;
+    LpaVector eid, profiles;
+    LpaString smdp, smds;
+} LpaUserResponse;
 /* The adapter returns the next Binder buffer. Its data stays valid while decoding. */
 typedef int (*LpaReadBuffer)(void *, const void **, size_t *);
 char *lpa_string_decode(LpaReadBuffer, void *, const LpaString *);

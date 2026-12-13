@@ -23,8 +23,12 @@ with tempfile.TemporaryDirectory(prefix="lpa-host-tests-") as directory:
     command = [args.cc, "-shared", "-fPIC", "-Wall", "-Wextra", "-Werror"]
     if args.curl_include:
         command += ["-I", str(args.curl_include)]
-    subprocess.run(command + [str(source / "lpa-http.c"), str(source / "lpa-wire.c"),
+    subprocess.run(command + [str(source / "lpa-http.c"), str(source / "lpa-wire.c"), str(source / "lpa-download.c"),
                              args.curl_link, "-o", str(library)], check=True)
-    result = subprocess.run(["python3", str(source / "test_bridge.py"), "-v"], env={
+    result = subprocess.run(["python3", str(source / "test_bridge.py"), "-v"], timeout=120, env={
         **os.environ, "LPA_TEST_LIBRARY": str(library), "LPA_OPENSSL": json.dumps(openssl)})
+    if result.returncode:
+        raise SystemExit(result.returncode)
+    result = subprocess.run(["python3", str(source / "test_download.py"), "-v"], timeout=120, env={
+        **os.environ, "LPA_TEST_LIBRARY": str(library)})
     raise SystemExit(result.returncode)

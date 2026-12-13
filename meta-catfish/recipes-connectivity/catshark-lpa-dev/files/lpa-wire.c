@@ -5,6 +5,8 @@
 _Static_assert(sizeof(LpaWireHttp) == 72, "HIDL HTTP layout");
 _Static_assert(sizeof(LpaWireHeader) == 32, "HIDL header layout");
 _Static_assert(sizeof(LpaProgress) == 20, "HIDL progress layout");
+_Static_assert(sizeof(LpaUserRequest) == 104, "HIDL user request layout");
+_Static_assert(sizeof(LpaUserResponse) == 72, "HIDL user response layout");
 
 int lpa_ack_matches(int32_t expected, int32_t token, int32_t result)
 {
