@@ -1,5 +1,5 @@
 SUMMARY = "Experimental Catshark vendor LPA HTTPS bridge"
-PR = "r3"
+PR = "r4"
 LICENSE = "MIT"
 LIC_FILES_CHKSUM = "file://${COMMON_LICENSE_DIR}/MIT;md5=0835ade698e0bcf8506ecda2f7b4f302"
 SRC_URI = "file://catshark-lpa-dev.c file://catshark-lpa-mock.c file://lpa-http.c file://lpa-http.h file://lpa-wire.c file://lpa-wire.h file://lpa-download.c file://lpa-download.h"

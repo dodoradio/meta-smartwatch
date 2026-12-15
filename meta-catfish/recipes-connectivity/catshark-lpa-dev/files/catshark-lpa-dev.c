@@ -334,7 +334,9 @@ static GBinderLocalReply *response_cb(GBinderLocalObject *object,
 {
     Bridge *bridge = data;
     GBinderReader reader;
-    gint32 token, result;
+    gint32 token = -1, result = -1;
+    const char *reason = "unexpected_callback";
+    guint32 user_event = G_MAXUINT32, user_result = G_MAXUINT32;
     (void)object; (void)flags;
     *status = 0;
     if (g_strcmp0(gbinder_remote_request_interface(request), IFACE "Response")) {
@@ -344,9 +346,21 @@ static GBinderLocalReply *response_cb(GBinderLocalObject *object,
     gbinder_remote_request_init_reader(request, &reader);
     if (code == GBINDER_FIRST_CALL_TRANSACTION && bridge->downloading) {
         const LpaUserResponse *response;
-        if (!gbinder_reader_read_int32(&reader, &token)) goto invalid;
+        if (!gbinder_reader_read_int32(&reader, &token)) {
+            reason = "missing_user_token";
+            goto invalid;
+        }
         response = gbinder_reader_read_hidl_struct(&reader, LpaUserResponse);
-        if (!response || response->profiles.count > 64 || response->result > 2) goto invalid;
+        if (!response) { reason = "bad_user_layout"; goto invalid; }
+        user_event = response->event;
+        user_result = response->result;
+        fprintf(stderr, "user_response wire_token=%d event=%u result=%u profiles=%u phase=%d query=%d add=%d consent=%d\n",
+            token, user_event, user_result, response->profiles.count, bridge->download.phase,
+            bridge->download.query_token, bridge->download.add_token, bridge->download.consent_token);
+        if (response->profiles.count > 64 || response->result > 2) {
+            reason = "invalid_user_fields";
+            goto invalid;
+        }
         if ((response->event == 6 && token == bridge->download.query_token) ||
             (response->event == 9 && token == bridge->download.consent_token)) {
             if (bridge->response_timer) g_source_remove(bridge->response_timer);
@@ -358,10 +372,14 @@ static GBinderLocalReply *response_cb(GBinderLocalObject *object,
             response->event, response->result, response->profiles.count));
         return NULL;
     }
-    if (code != GBINDER_FIRST_CALL_TRANSACTION + 1 || !bridge->awaiting_ack ||
-        !gbinder_reader_read_int32(&reader, &token) ||
-        !gbinder_reader_read_int32(&reader, &result) ||
-        !lpa_ack_matches(bridge->request.token, token, result)) goto invalid;
+    if (code != GBINDER_FIRST_CALL_TRANSACTION + 1) goto invalid;
+    if (!bridge->awaiting_ack) { reason = "http_ack_without_request"; goto invalid; }
+    if (!gbinder_reader_read_int32(&reader, &token)) { reason = "missing_http_token"; goto invalid; }
+    if (!gbinder_reader_read_int32(&reader, &result)) { reason = "missing_http_result"; goto invalid; }
+    if (!lpa_ack_matches(bridge->request.token, token, result)) {
+        reason = result ? "http_ack_failure" : "http_ack_token_mismatch";
+        goto invalid;
+    }
     if (bridge->ack_timer) g_source_remove(bridge->ack_timer);
     bridge->ack_timer = 0;
     bridge->awaiting_ack = FALSE;
@@ -372,6 +390,9 @@ static GBinderLocalReply *response_cb(GBinderLocalObject *object,
     return NULL;
 invalid:
     fprintf(stderr, "Unexpected or failed completion acknowledgement or user response\n");
+    /* Protocol integers only: never dump activation codes, headers or bodies. */
+    fprintf(stderr, "callback_failure reason=%s code=%u wire_token=%d expected_http=%d result=%d pending_http=%d user_event=%u user_result=%u\n",
+        reason, code, token, bridge->request.token, result, bridge->awaiting_ack, user_event, user_result);
     bridge->exit_code = 1;
     stop(bridge);
     return NULL;
