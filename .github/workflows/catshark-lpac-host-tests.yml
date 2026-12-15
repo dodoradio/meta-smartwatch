@@ -1,0 +1,24 @@
+name: Catshark lpac host tests
+on:
+  push:
+    paths:
+      - 'meta-catfish/recipes-connectivity/lpac/**'
+      - '.github/workflows/catshark-lpac-host-tests.yml'
+  pull_request:
+    paths:
+      - 'meta-catfish/recipes-connectivity/lpac/**'
+      - '.github/workflows/catshark-lpac-host-tests.yml'
+permissions:
+  contents: read
+jobs:
+  host-tests:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install test compiler
+        run: sudo apt-get update && sudo apt-get install -y gcc python3
+      - name: Test driver and deliberately reintroduced regressions
+        run: python3 meta-catfish/recipes-connectivity/lpac/files/tests/test_driver.py --mutation-check
+      - name: Test inventory wrapper and service restoration
+        run: python3 meta-catfish/recipes-connectivity/lpac/files/test_wrapper.py

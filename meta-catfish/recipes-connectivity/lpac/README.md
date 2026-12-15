@@ -1,0 +1,76 @@
+# Catshark lpac APDU experiment
+
+This device append adds `driver_apdu_catshark.so` and packages it with the
+`catshark-lpac` inventory wrapper as `lpac-catshark`. The generic lpac Binder
+backend is unchanged. No downloaded profile or working APDU connection is
+claimed by this source change.
+
+The stock TicLpa app uses a host-side LPA over TelephonyManager APDUs. Static
+inspection of this watch's framework bytecode confirms its legacy logical
+channel call sends P2=-1 through to HIDL. The existing lpac backend sends0.
+The new backend selects only slot1 and the standard ISD-R AID, uses P2=-1,
+registers both callbacks and validates response code/type/serial and bounded
+embedded strings. Discovery, registration and each APDU wait have15s deadlines.
+Response ACKs are handled separately from final replies. Logs contain fixed
+messages and numeric status only.
+
+## Build and first device gate
+
+Build `MACHINE=catfish bitbake lpac`. Install the resulting `lpac` and
+`lpac-catshark` packages with their generated runtime dependencies. The wrapper
+requires Python core, fcntl and JSON packages. An image rebuild is unnecessary.
+
+Run as root:
+
+```sh
+catshark-lpac chip-info
+catshark-lpac profiles
+```
+
+Run the second command only after the first succeeds. Output is restricted to
+EID byte count or profile count; identifiers and raw lpac output are withheld.
+The wrapper rejects other running lpac/vendor-LPA clients, locks itself, stops
+oFono if it was active, then restores that prior active state on exit. Radio
+callback ownership is exclusive: do not start another radio/LPA client during
+a query. SIGKILL and power loss cannot be trapped; verify oFono after either.
+
+The gate is successful queries, clean owned-channel closure, restored oFono
+and repeatability. A timeout/unknown cleanup is failure even if the higher
+level query returned success. On failure inspect the numeric diagnostics and
+service state; do not automatically retry or restart the radio.
+
+## Explicit diagnostic controls
+
+`LPAC_CATSHARK_P2` accepts -1 or0..255; default -1 matches the verified stock
+framework. P2=0 is available only for a deliberately chosen comparison.
+
+The stock reader sends a basic-channel terminal-capability APDU before opening
+ISD-R. It is disabled by default. After separate approval, the explicit
+`--terminal-capability` flag sends CLA80/INSAA/P1=0/P2=0/P3=5/dataA903830107 and
+requires SW9000 before proceeding. This may change card state; it is not a
+read-only option. No channel1/2 closing or SIM-power workaround is copied.
+The driver closes only its own allocated channel. A broken transport can make
+closure impossible; diagnostics report this instead of claiming cleanup.
+
+Direct backend selection is `LPAC_APDU=catshark`. The wrapper intentionally
+exposes no download, enable, disable, delete or reset command. Direct use of
+lpac can perform those operations; it is outside this inventory gate and must
+not be substituted into the on-watch experiment without separate authorization.
+
+For future HTTPS use explicitly enable certificate and hostname verification
+and supply the dedicated GSMA trust store. The wrapper sets
+`LPAC_HTTP_SSL_VERIFY=1`; its current inventory commands use no HTTPS. The
+pinned lpac default permits TLS verification to be disabled when no trust store
+is supplied, so do not rely on implicit defaults during future provisioning.
+
+## Host checks
+
+Run `python3 files/test_wrapper.py` and the driver test runner under
+`files/tests/`. Wrapper tests cover service restoration, signals/timeouts,
+exclusive ownership, sanitized output and cleanup failures. Driver tests use
+an isolated fake transport; a host pass does not prove target ABI or card access.
+The device proof gate remains required after Dodo builds the package.
+
+The design and implementation are agent work reviewed by Dodo. Original stock
+bytecode and decompiled source stay private in the session's work directory;
+the implementation uses the documented HIDL interface and distilled behavior.

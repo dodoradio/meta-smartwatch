@@ -1,0 +1,230 @@
+#!/usr/bin/python3
+# SPDX-License-Identifier: MIT
+"""Run only lpac inventory queries while borrowing the radio callbacks."""
+import argparse
+import contextlib
+import fcntl
+import json
+import os
+import re
+from pathlib import Path
+import signal
+import subprocess
+import sys
+import time
+
+
+class ProbeError(Exception):
+    pass
+
+
+class Interrupted(ProbeError):
+    def __init__(self, signum):
+        super().__init__("Interrupted; modem operation outcome is unknown")
+        self.signum = signum
+
+
+def interrupted(signum, frame):
+    raise Interrupted(signum)
+
+
+class System:
+    def __init__(self):
+        self.deadline = time.monotonic() + 60
+
+    @contextlib.contextmanager
+    def lock(self):
+        fd = os.open('/run/lock/catshark-lpac.lock',
+                     os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
+        try:
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                raise ProbeError('Another Catshark query holds the lock') from None
+            yield
+        finally:
+            os.close(fd)
+
+    def check_clients(self):
+        names = {'lpac', 'catshark-lpa-dev', 'catshark-lpa-probe', 'catshark-lpac'}
+        for proc in Path('/proc').iterdir():
+            if not proc.name.isdecimal() or int(proc.name) == os.getpid():
+                continue
+            try:
+                executable = os.path.basename(os.readlink(proc / 'exe'))
+                args = [a for a in (proc / 'cmdline').read_bytes().split(b'\0') if a]
+                argv0 = os.path.basename(os.fsdecode(args[0])) if args else ''
+                script = os.path.basename(os.fsdecode(args[1])) if len(args) > 1 else ''
+            except FileNotFoundError:
+                continue
+            except PermissionError:
+                raise ProbeError('Cannot check ownership of radio clients') from None
+            python_script = (executable.startswith('python') or argv0.startswith('python')) and script == 'catshark-lpac'
+            if executable in names or argv0 in names or python_script:
+                raise ProbeError('Another lpac or vendor LPA client is running')
+
+    def run(self, argv, env=None, cleanup=False):
+        timeout = 15 if cleanup else self.deadline - time.monotonic()
+        if timeout <= 0:
+            raise ProbeError('Query deadline reached')
+        child = subprocess.Popen(argv, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                                 env=env, start_new_session=True)
+        try:
+            stdout, stderr = child.communicate(timeout=timeout)
+            return child.returncode, stdout, stderr
+        except BaseException:
+            handlers = {sig: signal.signal(sig, signal.SIG_IGN)
+                        for sig in (signal.SIGINT, signal.SIGTERM)}
+            try:
+                try:
+                    os.killpg(child.pid, signal.SIGTERM)
+                except ProcessLookupError:
+                    pass
+                try:
+                    child.wait(timeout=3)
+                except subprocess.TimeoutExpired:
+                    try:
+                        os.killpg(child.pid, signal.SIGKILL)
+                    except ProcessLookupError:
+                        pass
+                    child.wait(timeout=3)
+            finally:
+                for sig, handler in handlers.items():
+                    signal.signal(sig, handler)
+            raise
+
+    def state(self, cleanup=False):
+        code, out, _ = self.run(['/bin/systemctl', 'is-active', 'ofono.service'], cleanup=cleanup)
+        state = out.strip()
+        if (code == 0 and state == b'active') or (code == 3 and state == b'inactive'):
+            return state
+        raise ProbeError('oFono must be active or inactive before the query')
+
+    def service(self, action, cleanup=False):
+        code, _, _ = self.run(['/bin/systemctl', action, 'ofono.service'], cleanup=cleanup)
+        if code:
+            raise ProbeError('oFono ' + action + ' failed')
+
+
+
+_DIAGNOSTICS = (
+    re.compile(r'catshark: open slot=1 p2=(-1|[0-9]{1,3})'),
+    re.compile(r'catshark: response=[0-9]{1,10} radio_error=[0-9]{1,10}'),
+    re.compile(r'catshark: terminal capability sw=[0-9a-fA-F]{4}'),
+)
+_STATIC_DIAGNOSTICS = {
+    'catshark: operation timeout',
+    'catshark: channel cleanup unavailable after transport failure',
+    'catshark: channel close failed',
+}
+_CLEANUP_FAILURES = _STATIC_DIAGNOSTICS - {'catshark: operation timeout'}
+
+
+def driver_diagnostics(raw):
+    failed_cleanup = False
+    for line in raw.splitlines():
+        try:
+            text = line.decode('ascii')
+        except UnicodeError:
+            continue
+        accepted = text in _STATIC_DIAGNOSTICS
+        for index, pattern in enumerate(_DIAGNOSTICS):
+            match = pattern.fullmatch(text)
+            if match and (index != 0 or -1 <= int(match[1]) <= 255):
+                accepted = True
+        if accepted:
+            print(text, file=sys.stderr)
+            failed_cleanup |= text in _CLEANUP_FAILURES
+    return failed_cleanup
+
+
+def sanitized_output(command, raw):
+    if len(raw) > 1024 * 1024:
+        raise ProbeError('Invalid lpac result')
+    try:
+        result = json.loads(raw)
+        payload = result['payload']
+        if result['type'] != 'lpa' or type(payload['code']) is not int or payload['code'] != 0:
+            raise ValueError()
+        data = payload['data']
+        if command == 'profiles':
+            if not isinstance(data, list) or any(not isinstance(x, dict) for x in data):
+                raise ValueError()
+            return {'profiles': len(data)}
+        eid = data['eidValue']
+        if not isinstance(eid, str) or len(eid) != 32 or not eid.isascii() or not eid.isdecimal():
+            raise ValueError()
+        return {'eid_bytes': len(eid) // 2}
+    except (ValueError, TypeError, KeyError, UnicodeError):
+        raise ProbeError('Invalid or unsuccessful lpac result') from None
+
+
+def probe(command, terminal_capability=False, system=None):
+    if os.geteuid() != 0:
+        raise ProbeError('Root is required')
+    try:
+        p2 = int(os.environ.get('LPAC_CATSHARK_P2', '-1'))
+    except ValueError:
+        raise ProbeError('Invalid LPAC_CATSHARK_P2') from None
+    if p2 < -1 or p2 > 255:
+        raise ProbeError('Invalid LPAC_CATSHARK_P2')
+    env = {'PATH': '/usr/sbin:/usr/bin:/sbin:/bin', 'LANG': 'C', 'LC_ALL': 'C',
+           'LPAC_APDU': 'catshark', 'LPAC_CATSHARK_P2': str(p2),
+           'LPAC_CATSHARK_TERMINAL_CAPABILITY': '1' if terminal_capability else '0',
+           'LPAC_HTTP_SSL_VERIFY': '1'}
+    system = system or System()
+    old_handlers = {s: signal.signal(s, interrupted) for s in (signal.SIGINT, signal.SIGTERM)}
+    try:
+        with system.lock():
+            system.check_clients()
+            prior = system.state()
+            restore = prior == b'active'
+            try:
+                if restore:
+                    system.service('stop')
+                if system.state() != b'inactive':
+                    raise ProbeError('oFono did not stop')
+                system.check_clients()
+                argv = ['/usr/bin/lpac', 'chip', 'info'] if command == 'chip-info' else ['/usr/bin/lpac', 'profile', 'list']
+                code, raw, diagnostics = system.run(argv, env=env)
+                failed_cleanup = driver_diagnostics(diagnostics)
+                if code or failed_cleanup:
+                    raise ProbeError('lpac query failed; inspect bounded driver diagnostics separately')
+                result = sanitized_output(command, raw)
+            finally:
+                # A second interrupt must not prevent restoration of callback ownership.
+                for sig in old_handlers:
+                    signal.signal(sig, signal.SIG_IGN)
+                if restore:
+                    system.service('start', cleanup=True)
+                    if system.state(cleanup=True) != b'active':
+                        raise ProbeError('oFono restoration failed')
+            return result
+    finally:
+        for sig, handler in old_handlers.items():
+            signal.signal(sig, handler)
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--terminal-capability', action='store_true',
+                        help='explicitly send the stock terminal-capability APDU before opening ISD-R')
+    parser.add_argument('command', choices=('chip-info', 'profiles'))
+    args = parser.parse_args(argv)
+    try:
+        print(json.dumps(probe(args.command, args.terminal_capability)))
+        return 0
+    except Interrupted as exc:
+        print(str(exc), file=sys.stderr)
+        return 128 + exc.signum
+    except subprocess.TimeoutExpired:
+        print('Query timed out; no automatic retry', file=sys.stderr)
+        return 1
+    except (ProbeError, OSError):
+        # Never interpolate third-party exception text or captured stdout/stderr.
+        print('Catshark query failed; verify radio and oFono state before retrying', file=sys.stderr)
+        return 1
+
+
+if __name__ == '__main__':
+    sys.exit(main())

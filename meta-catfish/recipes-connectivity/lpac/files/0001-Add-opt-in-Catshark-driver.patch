@@ -1,0 +1,26 @@
+From: AsteroidOS development <codex@dodorad.io>
+Subject: [PATCH] Add an opt-in Catshark APDU driver target
+
+Keep the generic Binder driver unchanged while investigating the stock
+Catshark APDU initialization path. Source is supplied by the device layer.
+
+Upstream-Status: Inappropriate [device development integration]
+
+--- a/driver/CMakeLists.txt
++++ b/driver/CMakeLists.txt
+@@ -201,3 +201,15 @@
+ set_target_properties(euicc-driver-loader PROPERTIES SOVERSION ${PROJECT_VERSION_MAJOR})
+ install(TARGETS euicc-driver-loader LIBRARY DESTINATION ${CMAKE_INSTALL_LIBDIR}
+                                     FILE_SET public_headers DESTINATION ${CMAKE_INSTALL_INCLUDEDIR})
++
++option(LPAC_WITH_APDU_CATSHARK "Build the opt-in Catshark APDU driver" OFF)
++if(LPAC_WITH_APDU_CATSHARK)
++    find_package(PkgConfig REQUIRED)
++    pkg_check_modules(CATSHARK_GBINDER REQUIRED IMPORTED_TARGET libgbinder)
++    pkg_check_modules(CATSHARK_GLIB REQUIRED IMPORTED_TARGET glib-2.0)
++    add_library(driver_apdu_catshark SHARED apdu/catshark.c)
++    target_link_libraries(driver_apdu_catshark PRIVATE euicc euicc-drivers
++        PkgConfig::CATSHARK_GBINDER PkgConfig::CATSHARK_GLIB)
++    set_target_properties(driver_apdu_catshark PROPERTIES PREFIX "")
++    install(TARGETS driver_apdu_catshark LIBRARY DESTINATION ${DRIVER_INSTALL_PATH})
++endif()
