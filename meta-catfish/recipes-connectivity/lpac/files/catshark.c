@@ -405,5 +405,47 @@ static int init(struct euicc_apdu_interface *interface)
     interface->transmit = transmit;
     return 0;
 }
+/* Fixed GetEuiccDataRequest(tagList=EID), matching es10c_get_eid and
+ * es10x_command_buildrequest_last. No SELECT or logical-channel allocation. */
+static int basic_eid(void *interface, int argc, char **argv)
+{
+    static const uint8_t request[] = {0x80,0xe2,0x91,0,6,0xbf,0x3e,3,0x5c,1,0x5a};
+    uint8_t payload[512];
+    size_t used = 0;
+    unsigned round = 0;
+    int result = 1;
+    (void)interface;
+    if (argc != 2 || strcmp(argv[1], "basic-eid")) return 1;
+    if (getenv("LPAC_CATSHARK_TERMINAL_CAPABILITY") &&
+        strcmp(getenv("LPAC_CATSHARK_TERMINAL_CAPABILITY"), "0")) return 1;
+    if (getenv("LPAC_CATSHARK_SPLIT_SELECT") &&
+        strcmp(getenv("LPAC_CATSHARK_SPLIT_SELECT"), "0")) return 1;
+    if (connect_card(NULL)) return 1;
+    if (transmit_raw(BASIC, 0, request, sizeof(request))) goto done;
+    for (;;) {
+        size_t length = strlen(state.hex) / 2;
+        fprintf(stderr, "catshark: basic eid sw=%02x%02x\n", state.sw1, state.sw2);
+        if (length > sizeof(payload) - used) goto done;
+        if (!catshark_hex(state.hex, length * 2, payload + used)) goto done;
+        used += length;
+        if (state.sw1 != 0x61) break;
+        if (round++ == 4) goto done;
+        uint8_t next[] = {0x80,0xc0,0,0,state.sw2};
+        if (transmit_raw(BASIC, 0, next, sizeof(next))) goto done;
+    }
+    /* The expected response is BF3E {5A <16-byte decimal EID>}. No other
+     * structure or successful status alone counts as an EID response. */
+    if (state.sw1 != 0x90 || state.sw2 || used != 21 ||
+        memcmp(payload, (uint8_t[]){0xbf,0x3e,0x12,0x5a,0x10}, 5)) goto done;
+    for (size_t i = 5; i < used; i++)
+        if ((payload[i] >> 4) > 9 || (payload[i] & 15) > 9) goto done;
+    result = 0;
+done:
+    memset(payload, 0, sizeof(payload));
+    disconnect(NULL); /* channel remains -1; no close is sent for basic mode. */
+    if (result) fprintf(stderr, "catshark: basic eid failed\n");
+    else puts("{\"eid_bytes\":16}");
+    return result;
+}
 DRIVER_INTERFACE = { .type = DRIVER_APDU, .name = "catshark",
-    .init = (int (*)(void *))init, .main = NULL, .fini = NULL };
+    .init = (int (*)(void *))init, .main = basic_eid, .fini = NULL };

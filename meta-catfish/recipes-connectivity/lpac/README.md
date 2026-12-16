@@ -93,3 +93,27 @@ Then run one explicit split-select query. Distinguish allocation failure from
 SELECT failure; if selection succeeds, require successful chip-info, profile
 inventory and oFono recovery before claiming usable lpac access. Target build
 and actual behavior remain unproved until this gate runs.
+
+## Basic-channel EID diagnostic (r3)
+
+`catshark-lpac basic-eid` invokes the driver's fixed `basic-eid` entrypoint.
+It borrows the radio callbacks through the usual wrapper, but never calls
+logical-channel open/close or SELECT. It sends only the pinned lpac GetEID
+payload through basic-channel STORE DATA, followed by at most four GET RESPONSE
+commands when SW61xx requests continuation. No terminal capability is sent;
+initialization flags are rejected for this command. There is no general raw
+basic-APDU command.
+
+Request: header80E29100, data BF3E035C015A, following es10c_get_eid and the
+last-fragment request builder in the pinned lpac source. Response accumulation
+is bounded512bytes. Only final SW9000 plus the exact canonical BF3E/5A response
+containing16bytes of decimal-BCD EID is accepted. Status-only success or other
+payload shapes fail. Output is exactly an EID byte count, with status words
+on stderr; the EID value is never printed. Unexpected response shapes are a
+failed diagnostic, not evidence that no eUICC exists.
+
+This is an explicitly requested read query to whichever application is already
+selected on the basic channel. It does not establish beforehand that ISD-R
+is selected. Success would demonstrate usable GetEID access in that context;
+failure must be interpreted using its measured status. Build `bitbake lpac`
+and install lpac/lpac-catshark r3 before running the device gate.

@@ -5,6 +5,7 @@
 #endif
 #include CATSHARK_SOURCE
 #include <assert.h>
+#include <unistd.h>
 
 static GBinderServiceManager fake_sm;
 static GBinderRemoteObject fake_remote;
@@ -19,6 +20,8 @@ static gboolean auto_reply, response_first, transport_failure, submit_failure;
 static gboolean select_transport_failure;
 static int allocated_channel;
 static unsigned io_status[8], io_status_count, io_status_index;
+static const char *io_payload[8];
+static unsigned io_payload_count, io_payload_index, io_radio_error, releases;
 static struct { guint code; GBinderLocalRequest request; } history[64];
 struct event {
     int kind;
@@ -47,6 +50,7 @@ static void reset(int expected)
     unsetenv("LPAC_CATSHARK_SPLIT_SELECT");
     select_transport_failure = FALSE; allocated_channel = 7;
     io_status_count = io_status_index = 0;
+    io_payload_count = io_payload_index = io_radio_error = releases = 0;
     memset(history, 0, sizeof(history));
 }
 static void deliver(int type, int serial, int error, guint code, int channel)
@@ -94,18 +98,22 @@ gboolean g_main_context_iteration(void *context, gboolean blocking)
             event.sent(&fake_client, &reply, transport_failure ? -1 : event.status, event.data);
         } else if (event.kind == 2) {
             if (event.code == TRANSMIT - 1 || event.code == BASIC - 1) {
-                struct response_info info = { 0, event.serial, 0 };
-                static const char hex[] = "aB09";
+                struct response_info info = { 0, event.serial, (int)io_radio_error };
+                const char *hex = "aB09";
+                if (io_payload_count) {
+                    unsigned index = io_payload_index < io_payload_count ? io_payload_index++ : io_payload_count - 1;
+                    hex = io_payload[index];
+                }
                 unsigned status_word = 0x9000;
                 if (io_status_count) {
                     unsigned index = io_status_index < io_status_count ? io_status_index++ : io_status_count - 1;
                     status_word = io_status[index];
                 }
                 struct io_result io = { .sw1 = status_word >> 8, .sw2 = status_word & 255,
-                    .data = { .data.str = hex, .len = sizeof(hex) - 1 } };
+                    .data = { .data.str = hex, .len = strlen(hex) } };
                 GBinderRemoteRequest request = { .iface = RESPONSE, .first = &info,
                     .first_size = sizeof(info), .second = &io, .second_size = sizeof(io),
-                    .child = hex, .child_size = sizeof(hex) };
+                    .child = hex, .child_size = strlen(hex) + 1 };
                 int status;
                 response(NULL, &request, event.code, 0, &status, NULL);
                 assert(!status);
@@ -214,7 +222,7 @@ GBinderLocalObject *gbinder_servicemanager_new_local_object(GBinderServiceManage
 void gbinder_local_object_drop(GBinderLocalObject *object) { assert(object); }
 void gbinder_client_unref(GBinderClient *client) { (void)client; }
 void gbinder_remote_object_unref(GBinderRemoteObject *remote) { (void)remote; }
-void gbinder_servicemanager_unref(GBinderServiceManager *sm) { (void)sm; }
+void gbinder_servicemanager_unref(GBinderServiceManager *sm) { if (sm) releases++; }
 
 static void matching(void)
 {
@@ -457,10 +465,92 @@ static void connection_and_transport(void)
     reset(OPEN-1); begin(OPEN-1); transport_failure = TRUE;
     assert(send_request(OPEN,gbinder_client_new_request(&fake_client)) == -EIO);
 }
+static int run_basic_eid(char *output, size_t capacity)
+{
+    char *argv[] = {"apdu", "basic-eid"};
+    FILE *capture = tmpfile();
+    assert(capture);
+    fflush(stdout);
+    int saved = dup(STDOUT_FILENO);
+    assert(saved >= 0 && dup2(fileno(capture), STDOUT_FILENO) >= 0);
+    int result = driver_if.main(NULL,2,argv);
+    fflush(stdout);
+    assert(dup2(saved, STDOUT_FILENO) >= 0); close(saved);
+    rewind(capture); size_t length = fread(output,1,capacity-1,capture);
+    output[length] = 0; fclose(capture);
+    assert(state.channel == -1 && !state.client && !state.sm && !state.remote);
+    assert(releases == 1);
+    for (unsigned i = 1; i < sends; i++) {
+        assert(history[i].code == BASIC);
+        const struct apdu *apdu = (const struct apdu *)history[i].request.object;
+        assert(apdu->channel == 0);
+        assert(apdu->cla == 0x80);
+        if (i == 1) {
+            assert(apdu->ins == 0xe2 && apdu->p1 == 0x91 && apdu->p2 == 0 && apdu->p3 == 6);
+            assert(!strcmp(history[i].request.string,"BF3E035C015A") && history[i].request.hidl_length == 12);
+        } else {
+            assert(apdu->ins == 0xc0 && apdu->p1 == 0 && apdu->p2 == 0);
+            assert(!history[i].request.hidl_length);
+        }
+    }
+    assert(history[0].code == 1); /* Callback registration is the only non-BASIC request. */
+    return result;
+}
+static void basic_eid_tests(void)
+{
+    static const char valid[] = "BF3E125A1012345678901234567890123456789012";
+    /* The sequence above has 16 BCD bytes following the five-byte header. */
+    char output[128];
+    reset(0); auto_reply = TRUE; io_payload[0] = valid; io_payload_count = 1;
+    assert(run_basic_eid(output,sizeof(output)) == 0);
+    assert(!strcmp(output,"{\"eid_bytes\":16}\n") && sends == 2);
+
+    reset(0); auto_reply = TRUE; io_payload_count = io_status_count = 2;
+    io_payload[0] = "BF3E125A10"; io_payload[1] = valid + 10;
+    io_status[0] = 0x6110; io_status[1] = 0x9000;
+    assert(run_basic_eid(output,sizeof(output)) == 0 && sends == 3);
+    const struct apdu *get = (const struct apdu *)history[2].request.object;
+    assert(get->p3 == 0x10 && !strcmp(output,"{\"eid_bytes\":16}\n"));
+
+    reset(0); auto_reply = TRUE; io_payload[0] = ""; io_payload_count = 1;
+    io_status[0] = 0x6100; io_status_count = 1;
+    assert(run_basic_eid(output,sizeof(output)) != 0 && !*output && sends == 6);
+
+    reset(0); auto_reply = TRUE; io_payload[0] = valid; io_payload_count = 1;
+    io_radio_error = 17;
+    assert(run_basic_eid(output,sizeof(output)) != 0 && !*output && sends == 2);
+    reset(0); auto_reply = TRUE; io_payload[0] = valid; io_payload_count = 1;
+    io_status[0] = 0x6d00; io_status_count = 1;
+    assert(run_basic_eid(output,sizeof(output)) != 0 && !*output);
+
+    const char *invalid[] = {"", "9000", "BF3E125A10", "BF3F125A1012345678901234567890123456789012",
+        "BF3E135A1012345678901234567890123456789012",
+        "BF3E125A1112345678901234567890123456789012",
+        "BF3E125A101234567890123456789012345678901A", "BF3E125A101234567890123456789012345678901Z"};
+    for (size_t i = 0; i < sizeof(invalid)/sizeof(invalid[0]); i++) {
+        reset(0); auto_reply = TRUE; io_payload[0] = invalid[i]; io_payload_count = 1;
+        assert(run_basic_eid(output,sizeof(output)) != 0 && !*output);
+    }
+    char oversized[1027]; memset(oversized,'0',sizeof(oversized)-1); oversized[sizeof(oversized)-1] = 0;
+    reset(0); auto_reply = TRUE; io_payload[0] = oversized; io_payload_count = 1;
+    assert(run_basic_eid(output,sizeof(output)) != 0 && !*output);
+    char exact_cap[1025]; memset(exact_cap,'0',sizeof(exact_cap)-1); exact_cap[sizeof(exact_cap)-1] = 0;
+    reset(0); auto_reply = TRUE; io_payload_count = io_status_count = 2;
+    io_payload[0] = exact_cap; io_payload[1] = "00"; io_status[0] = 0x6101; io_status[1] = 0x9000;
+    assert(run_basic_eid(output,sizeof(output)) != 0 && !*output && sends == 3);
+
+    char *argv[] = {"apdu", "basic-eid"};
+    reset(0); assert(driver_if.main(NULL,1,argv) != 0 && !sends);
+    argv[1] = "other"; assert(driver_if.main(NULL,2,argv) != 0 && !sends); argv[1] = "basic-eid";
+    setenv("LPAC_CATSHARK_SPLIT_SELECT","1",1);
+    assert(driver_if.main(NULL,2,argv) != 0 && !sends);
+    unsetenv("LPAC_CATSHARK_SPLIT_SELECT"); setenv("LPAC_CATSHARK_TERMINAL_CAPABILITY","1",1);
+    assert(driver_if.main(NULL,2,argv) != 0 && !sends);
+}
 int main(void)
 {
     matching(); acknowledgements(); indication_and_burst_ack(); bad_structs(); bad_strings(); deadlines_and_death();
-    cleanup_ownership(); early_completion(); outgoing_and_decode(); p2_and_open(); split_select(); connection_and_transport();
-    reset(0); puts("12 driver test groups passed");
+    cleanup_ownership(); early_completion(); outgoing_and_decode(); p2_and_open(); split_select(); connection_and_transport(); basic_eid_tests();
+    reset(0); puts("13 driver test groups passed");
     return 0;
 }

@@ -225,6 +225,52 @@ class WrapperTests(unittest.TestCase):
                 w.main(['--split-select', '--terminal-capability', 'profiles'])
             probe.assert_not_called()
 
+    def test_basic_eid_mapping_and_redacted_output(self):
+        system = FakeSystem()
+        system.raw = b'{"eid_bytes":16}'
+        self.assertEqual(w.probe('basic-eid', system=system), {'eid_bytes': 16})
+        self.assertIn(('/usr/bin/lpac', 'driver', 'apdu', 'basic-eid'), system.actions)
+        self.assertEqual(system.current, b'active')
+        self.assertEqual(system.env['LPAC_CATSHARK_SPLIT_SELECT'], '0')
+        self.assertEqual(system.env['LPAC_CATSHARK_TERMINAL_CAPABILITY'], '0')
+
+    def test_basic_eid_strict_success_schema(self):
+        for data in ({'eid_bytes': True}, {'eid_bytes': 16.0}, {'eid_bytes': 15},
+                     {'eid_bytes': '16'}, {'eid_bytes': 16, 'eidValue': SECRET},
+                     {'eid_bytes': 16, 'extra': None}, {}, [], None,
+                     {'payload': {'code': 0, 'data': {'eid_bytes': 16}}}):
+            with self.subTest(data=data), self.assertRaises(w.ProbeError) as error:
+                w.sanitized_output('basic-eid', json.dumps(data).encode())
+            self.assertNotIn(SECRET, str(error.exception))
+
+    def test_basic_eid_conflicts_before_side_effects(self):
+        for flag in ('terminal_capability', 'split_select'):
+            system = FakeSystem()
+            with self.assertRaises(w.ProbeError):
+                w.probe('basic-eid', system=system, **{flag: True})
+            self.assertEqual(system.actions, [])
+            cli_flag = '--' + flag.replace('_', '-')
+            with patch.object(w, 'probe') as probe:
+                with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
+                    w.main([cli_flag, 'basic-eid'])
+                probe.assert_not_called()
+
+    def test_basic_eid_failure_diagnostic_overrides_exit_zero(self):
+        system = FakeSystem()
+        system.raw = b'{"eid_bytes":16}'
+        system.stderr = b'catshark: basic eid failed\n'
+        with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(w.ProbeError):
+            w.probe('basic-eid', system=system)
+        self.assertEqual(system.current, b'active')
+
+    def test_basic_eid_cli_is_allowed(self):
+        output = io.StringIO()
+        with patch.object(w, 'probe', return_value={'eid_bytes': 16}) as probe:
+            with contextlib.redirect_stdout(output):
+                self.assertEqual(w.main(['basic-eid']), 0)
+            probe.assert_called_once_with('basic-eid', False, split_select=False)
+        self.assertEqual(json.loads(output.getvalue()), {'eid_bytes': 16})
+
     def test_cli_redacts_exception_and_only_allows_queries(self):
         for error in (OSError(SECRET), w.ProbeError(SECRET), subprocess.TimeoutExpired(SECRET, 60)):
             err = io.StringIO()
@@ -249,14 +295,16 @@ class WrapperTests(unittest.TestCase):
         lines = ['catshark: open slot=1 p2=-1', 'catshark: open slot=1 p2=255',
                  'catshark: response=105 radio_error=17',
                  'catshark: terminal capability sw=9000', 'catshark: operation timeout',
-                 'catshark: split allocation channel=1', 'catshark: split select sw=6A82']
+                 'catshark: split allocation channel=1', 'catshark: split select sw=6A82',
+                 'catshark: basic eid sw=9000']
         rejected = [SECRET, 'catshark: open slot=1 p2=256',
                     'catshark: response=105 radio_error=17 ' + SECRET,
                     'catshark: terminal capability sw=9000 ' + SECRET,
                     'catshark: unknown ' + SECRET, 'catshark: open slot=2 p2=0',
                     'catshark: split allocation channel=1 ' + SECRET,
                     'catshark: split select sw=9000 ' + SECRET,
-                    'catshark: split allocation channel=-1', 'catshark: split select sw=900']
+                    'catshark: split allocation channel=-1', 'catshark: split select sw=900',
+                    'catshark: basic eid sw=9000 ' + SECRET, 'catshark: basic eid sw=90']
         output = io.StringIO()
         with contextlib.redirect_stderr(output):
             self.assertFalse(w.driver_diagnostics(('\n'.join(lines + rejected) + '\n').encode()))

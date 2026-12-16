@@ -49,6 +49,8 @@ def main():
                 "supply AID during split allocation": ('split ? "" : hex', 'hex'),
                 "accept failed SELECT status": ('if (state.sw1 != 0x90 || state.sw2 != 0) goto select_failed;', 'if (0) goto select_failed;'),
                 "unbound GET RESPONSE count": ('state.sw1 == 0x61 && rounds++ < 4', 'state.sw1 == 0x61 && rounds++ < 5'),
+                "accept wrong basic EID TLV tag": ('memcmp(payload, (uint8_t[]){0xbf,0x3e,0x12,0x5a,0x10}, 5)', '0'),
+                "accept nondecimal basic EID": ('if ((payload[i] >> 4) > 9 || (payload[i] & 15) > 9) goto done;', 'if (0) goto done;'),
             }
             for index, (name, (before, after)) in enumerate(mutations.items()):
                 if original.count(before) != 1:

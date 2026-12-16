@@ -113,12 +113,14 @@ _DIAGNOSTICS = (
     re.compile(r'catshark: terminal capability sw=[0-9a-fA-F]{4}'),
     re.compile(r'catshark: split allocation channel=[0-9]{1,10}'),
     re.compile(r'catshark: split select sw=[0-9a-fA-F]{4}'),
+    re.compile(r'catshark: basic eid sw=[0-9a-fA-F]{4}'),
 )
 _STATIC_DIAGNOSTICS = {
     'catshark: operation timeout',
     'catshark: channel cleanup unavailable after transport failure',
     'catshark: channel close failed',
     'catshark: split select failed',
+    'catshark: basic eid failed',
 }
 _CLEANUP_FAILURES = _STATIC_DIAGNOSTICS - {'catshark: operation timeout'}
 
@@ -146,6 +148,10 @@ def sanitized_output(command, raw):
         raise ProbeError('Invalid lpac result')
     try:
         result = json.loads(raw)
+        if command == 'basic-eid':
+            if not isinstance(result, dict) or set(result) != {'eid_bytes'} or type(result['eid_bytes']) is not int or result['eid_bytes'] != 16:
+                raise ValueError()
+            return {'eid_bytes': 16}
         payload = result['payload']
         if result['type'] != 'lpa' or type(payload['code']) is not int or payload['code'] != 0:
             raise ValueError()
@@ -163,6 +169,8 @@ def sanitized_output(command, raw):
 
 
 def probe(command, terminal_capability=False, system=None, split_select=False):
+    if command == 'basic-eid' and (terminal_capability or split_select):
+        raise ProbeError('Basic EID query must be tested without initialization options')
     if terminal_capability and split_select:
         raise ProbeError('Terminal capability and split select must be tested separately')
     if os.geteuid() != 0:
@@ -191,7 +199,11 @@ def probe(command, terminal_capability=False, system=None, split_select=False):
                 if system.state() != b'inactive':
                     raise ProbeError('oFono did not stop')
                 system.check_clients()
-                argv = ['/usr/bin/lpac', 'chip', 'info'] if command == 'chip-info' else ['/usr/bin/lpac', 'profile', 'list']
+                argv = {
+                    'chip-info': ['/usr/bin/lpac', 'chip', 'info'],
+                    'profiles': ['/usr/bin/lpac', 'profile', 'list'],
+                    'basic-eid': ['/usr/bin/lpac', 'driver', 'apdu', 'basic-eid'],
+                }[command]
                 code, raw, diagnostics = system.run(argv, env=env)
                 failed_cleanup = driver_diagnostics(diagnostics)
                 if code or failed_cleanup:
@@ -218,8 +230,10 @@ def main(argv=None):
                         help='explicitly send the stock terminal-capability APDU before opening ISD-R')
     mode.add_argument('--split-select', action='store_true',
                       help='allocate a logical channel without an AID, then SELECT ISD-R on that owned channel')
-    parser.add_argument('command', choices=('chip-info', 'profiles'))
+    parser.add_argument('command', choices=('chip-info', 'profiles', 'basic-eid'))
     args = parser.parse_args(argv)
+    if args.command == 'basic-eid' and (args.terminal_capability or args.split_select):
+        parser.error('basic-eid cannot be combined with initialization options')
     try:
         print(json.dumps(probe(args.command, args.terminal_capability, split_select=args.split_select)))
         return 0
