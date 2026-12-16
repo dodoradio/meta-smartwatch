@@ -1,6 +1,6 @@
 FILESEXTRAPATHS:prepend := "${THISDIR}/files:"
 
-PR = "r1"
+PR = "r2"
 SRC_URI += "file://0001-Add-opt-in-Catshark-driver.patch \
             file://catshark.c \
             file://catshark-codec.h \

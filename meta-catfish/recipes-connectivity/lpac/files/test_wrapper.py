@@ -198,6 +198,33 @@ class WrapperTests(unittest.TestCase):
             with patch.dict(w.os.environ, {'LPAC_CATSHARK_P2': value}), self.assertRaises(w.ProbeError):
                 w.probe('profiles', system=FakeSystem())
 
+    def test_split_select_is_explicit_and_defaults_off(self):
+        for inherited in ('0', '1'):
+            system = FakeSystem()
+            with patch.dict(w.os.environ, {'LPAC_CATSHARK_SPLIT_SELECT': inherited}):
+                w.probe('profiles', system=system)
+            self.assertEqual(system.env['LPAC_CATSHARK_SPLIT_SELECT'], '0')
+        system = FakeSystem()
+        w.probe('profiles', False, system, split_select=True)
+        self.assertEqual(system.env['LPAC_CATSHARK_SPLIT_SELECT'], '1')
+        self.assertEqual(system.env['LPAC_CATSHARK_TERMINAL_CAPABILITY'], '0')
+
+    def test_split_select_cli_forwards_option(self):
+        with patch.object(w, 'probe', return_value={'profiles': 0}) as probe:
+            with contextlib.redirect_stdout(io.StringIO()):
+                self.assertEqual(w.main(['--split-select', 'profiles']), 0)
+            probe.assert_called_once_with('profiles', False, split_select=True)
+
+    def test_split_select_conflicts_before_any_service_changes(self):
+        system = FakeSystem()
+        with self.assertRaises(w.ProbeError):
+            w.probe('profiles', True, system, split_select=True)
+        self.assertEqual(system.actions, [])
+        with patch.object(w, 'probe') as probe:
+            with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
+                w.main(['--split-select', '--terminal-capability', 'profiles'])
+            probe.assert_not_called()
+
     def test_cli_redacts_exception_and_only_allows_queries(self):
         for error in (OSError(SECRET), w.ProbeError(SECRET), subprocess.TimeoutExpired(SECRET, 60)):
             err = io.StringIO()
@@ -221,11 +248,15 @@ class WrapperTests(unittest.TestCase):
     def test_diagnostics_allowlist_and_redaction(self):
         lines = ['catshark: open slot=1 p2=-1', 'catshark: open slot=1 p2=255',
                  'catshark: response=105 radio_error=17',
-                 'catshark: terminal capability sw=9000', 'catshark: operation timeout']
+                 'catshark: terminal capability sw=9000', 'catshark: operation timeout',
+                 'catshark: split allocation channel=1', 'catshark: split select sw=6A82']
         rejected = [SECRET, 'catshark: open slot=1 p2=256',
                     'catshark: response=105 radio_error=17 ' + SECRET,
                     'catshark: terminal capability sw=9000 ' + SECRET,
-                    'catshark: unknown ' + SECRET, 'catshark: open slot=2 p2=0']
+                    'catshark: unknown ' + SECRET, 'catshark: open slot=2 p2=0',
+                    'catshark: split allocation channel=1 ' + SECRET,
+                    'catshark: split select sw=9000 ' + SECRET,
+                    'catshark: split allocation channel=-1', 'catshark: split select sw=900']
         output = io.StringIO()
         with contextlib.redirect_stderr(output):
             self.assertFalse(w.driver_diagnostics(('\n'.join(lines + rejected) + '\n').encode()))
@@ -233,7 +264,7 @@ class WrapperTests(unittest.TestCase):
 
     def test_cleanup_diagnostics_fail_even_on_successful_child_exit(self):
         for diagnostic in ('catshark: channel cleanup unavailable after transport failure',
-                           'catshark: channel close failed'):
+                           'catshark: channel close failed', 'catshark: split select failed'):
             system = FakeSystem()
             system.stderr = diagnostic.encode()
             with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(w.ProbeError):

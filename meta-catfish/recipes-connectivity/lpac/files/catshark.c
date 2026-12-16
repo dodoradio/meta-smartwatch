@@ -330,8 +330,12 @@ static int open_channel(struct euicc_ctx *ctx, const uint8_t *aid, uint8_t lengt
     static const uint8_t terminal[] = {0x80,0xaa,0,0,5,0xa9,3,0x83,1,7};
     static const char digits[] = "0123456789ABCDEF";
     const char *capability = getenv("LPAC_CATSHARK_TERMINAL_CAPABILITY");
+    const char *split_env = getenv("LPAC_CATSHARK_SPLIT_SELECT");
+    gboolean split = split_env && !strcmp(split_env, "1");
     int i;
     (void)ctx;
+    if (split_env && strcmp(split_env, "0") && strcmp(split_env, "1")) return -EINVAL;
+    if (split && capability && strcmp(capability, "0")) return -EINVAL;
     if (!aid || length != 16 || state.channel > 0 || !state.client || state.broken)
         return -EINVAL;
     for (i = 0; i < length; i++) { hex[i*2] = digits[aid[i]>>4]; hex[i*2+1] = digits[aid[i]&15]; }
@@ -347,11 +351,31 @@ static int open_channel(struct euicc_ctx *ctx, const uint8_t *aid, uint8_t lengt
     request = gbinder_client_new_request(state.client);
     gbinder_local_request_init_writer(request, &writer);
     gbinder_writer_append_int32(&writer, ++state.serial);
-    gbinder_writer_append_hidl_string_copy(&writer, hex);
+    gbinder_writer_append_hidl_string_copy(&writer, split ? "" : hex);
     gbinder_writer_append_int32(&writer, state.p2);
     fprintf(stderr, "catshark: open slot=1 p2=%d\n", state.p2);
     if (send_request(OPEN, request)) return -EIO;
+    if (split) {
+        uint8_t select[21] = {0, 0xa4, 4, 0, 16};
+        unsigned rounds = 0;
+        fprintf(stderr, "catshark: split allocation channel=%d\n", state.channel);
+        if (state.channel > 19) goto select_failed;
+        select[0] = state.channel < 4 ? state.channel : 0x40 | (state.channel - 4);
+        memcpy(select + 5, aid, length);
+        if (transmit_raw(TRANSMIT, state.channel, select, sizeof(select))) goto select_failed;
+        fprintf(stderr, "catshark: split select sw=%02x%02x\n", state.sw1, state.sw2);
+        while (state.sw1 == 0x61 && rounds++ < 4) {
+            uint8_t get_response[] = {select[0], 0xc0, 0, 0, state.sw2};
+            if (transmit_raw(TRANSMIT, state.channel, get_response, sizeof(get_response))) goto select_failed;
+            fprintf(stderr, "catshark: split select sw=%02x%02x\n", state.sw1, state.sw2);
+        }
+        if (state.sw1 != 0x90 || state.sw2 != 0) goto select_failed;
+    }
     return state.channel;
+select_failed:
+    fprintf(stderr, "catshark: split select failed\n");
+    close_channel();
+    return -EIO;
 }
 static void close_apdu(struct euicc_ctx *ctx, uint8_t channel)
 {

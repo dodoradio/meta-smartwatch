@@ -74,3 +74,22 @@ The device proof gate remains required after Dodo builds the package.
 The design and implementation are agent work reviewed by Dodo. Original stock
 bytecode and decompiled source stay private in the session's work directory;
 the implementation uses the documented HIDL interface and distilled behavior.
+
+## Split allocation/selection diagnostic (r2)
+
+`catshark-lpac --split-select chip-info` uses the same wrapper safeguards but
+requests an empty-AID channel first. It logs the allocated channel, sends
+SELECT-by-AID for ISD-R on that owned channel (P2=0/FCI), and logs only status
+words. SW61xx is followed by at most four GET RESPONSE commands. Other than
+SW9000 after this sequence, selection fails and the owned channel is closed.
+Transport failure can prevent cleanup and is reported. The flag cannot be
+combined with terminal capability. It defaults off and is not an automatic
+fallback after a failed ordinary query. Channel allocation above19 is closed
+and rejected because its CLA encoding is unsupported.
+
+For the device gate, first use numeric tracing to compare the encoded normal
+open AID to the public expected ISD-R bytes, printing only a match boolean.
+Then run one explicit split-select query. Distinguish allocation failure from
+SELECT failure; if selection succeeds, require successful chip-info, profile
+inventory and oFono recovery before claiming usable lpac access. Target build
+and actual behavior remain unproved until this gate runs.

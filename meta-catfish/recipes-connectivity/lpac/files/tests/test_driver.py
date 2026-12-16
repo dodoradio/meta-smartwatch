@@ -27,7 +27,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--cc", default=os.environ.get("CC", "gcc"))
     parser.add_argument("--mutation-check", action="store_true",
-                        help="also require five deliberate regressions to fail")
+                        help="also require deliberate regressions to fail")
     parser.add_argument("--sanitize", action="store_true")
     args = parser.parse_args()
     resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
@@ -46,6 +46,9 @@ def main():
                 "include NUL in HIDL length": ("apdu.data.len = data_length * 2;", "apdu.data.len = data_length * 2 + 1;"),
                 "close another client's channel": ("if (channel == state.channel) close_channel();", "if (channel != 0) close_channel();"),
                 "report timeout as success": ("fail(-ETIMEDOUT);", "fail(0);"),
+                "supply AID during split allocation": ('split ? "" : hex', 'hex'),
+                "accept failed SELECT status": ('if (state.sw1 != 0x90 || state.sw2 != 0) goto select_failed;', 'if (0) goto select_failed;'),
+                "unbound GET RESPONSE count": ('state.sw1 == 0x61 && rounds++ < 4', 'state.sw1 == 0x61 && rounds++ < 5'),
             }
             for index, (name, (before, after)) in enumerate(mutations.items()):
                 if original.count(before) != 1:

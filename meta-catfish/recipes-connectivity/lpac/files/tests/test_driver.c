@@ -16,10 +16,14 @@ static gpointer timer_data;
 static guint last_code;
 static GBinderLocalRequest last_request;
 static gboolean auto_reply, response_first, transport_failure, submit_failure;
+static gboolean select_transport_failure;
+static int allocated_channel;
+static unsigned io_status[8], io_status_count, io_status_index;
+static struct { guint code; GBinderLocalRequest request; } history[64];
 struct event {
     int kind;
     guint code;
-    int serial;
+    int serial, status;
     GBinderClientReplyFunc sent;
     GBinderServiceManagerGetServiceFunc discovered;
     void *data;
@@ -40,6 +44,10 @@ static void reset(int expected)
     last_code = 0; memset(&last_request, 0, sizeof(last_request));
     auto_reply = response_first = transport_failure = submit_failure = FALSE;
     unsetenv("LPAC_CATSHARK_TERMINAL_CAPABILITY");
+    unsetenv("LPAC_CATSHARK_SPLIT_SELECT");
+    select_transport_failure = FALSE; allocated_channel = 7;
+    io_status_count = io_status_index = 0;
+    memset(history, 0, sizeof(history));
 }
 static void deliver(int type, int serial, int error, guint code, int channel)
 {
@@ -83,12 +91,17 @@ gboolean g_main_context_iteration(void *context, gboolean blocking)
         memmove(events, events + 1, --event_count * sizeof(events[0]));
         if (event.kind == 1) {
             GBinderRemoteReply reply = {0};
-            event.sent(&fake_client, &reply, transport_failure ? -1 : 0, event.data);
+            event.sent(&fake_client, &reply, transport_failure ? -1 : event.status, event.data);
         } else if (event.kind == 2) {
             if (event.code == TRANSMIT - 1 || event.code == BASIC - 1) {
                 struct response_info info = { 0, event.serial, 0 };
                 static const char hex[] = "aB09";
-                struct io_result io = { .sw1 = 0x90, .sw2 = 0,
+                unsigned status_word = 0x9000;
+                if (io_status_count) {
+                    unsigned index = io_status_index < io_status_count ? io_status_index++ : io_status_count - 1;
+                    status_word = io_status[index];
+                }
+                struct io_result io = { .sw1 = status_word >> 8, .sw2 = status_word & 255,
                     .data = { .data.str = hex, .len = sizeof(hex) - 1 } };
                 GBinderRemoteRequest request = { .iface = RESPONSE, .first = &info,
                     .first_size = sizeof(info), .second = &io, .second_size = sizeof(io),
@@ -96,7 +109,7 @@ gboolean g_main_context_iteration(void *context, gboolean blocking)
                 int status;
                 response(NULL, &request, event.code, 0, &status, NULL);
                 assert(!status);
-            } else deliver(0, event.serial, 0, event.code, 7);
+            } else deliver(0, event.serial, 0, event.code, allocated_channel);
         } else if (event.kind == 3) event.discovered(&fake_sm, &fake_remote, 0, event.data);
     } else {
         gboolean (*func)(gpointer) = timer_func;
@@ -114,15 +127,18 @@ gulong gbinder_client_transact(GBinderClient *client, guint code, guint flags,
 {
     (void)client; (void)destroy;
     assert(flags == (code == 1 ? 0 : GBINDER_TX_FLAG_ONEWAY));
+    assert(sends < 64);
+    history[sends].code = code; history[sends].request = *request;
     sends++; last_code = code; last_request = *request;
     if (submit_failure) return 0;
-    struct event completion = { .kind = 1, .sent = callback, .data = data };
+    struct event completion = { .kind = 1, .sent = callback, .data = data,
+        .status = select_transport_failure && code == TRANSMIT ? -1 : 0 };
     struct event radio = { .kind = 2, .code = code - 1, .serial = request->integers[0] };
     if (code == ACK) { ack_count++; enqueue(completion); }
     else {
-        if (auto_reply && response_first && code != 1) enqueue(radio);
+        if (auto_reply && response_first && code != 1 && !completion.status) enqueue(radio);
         enqueue(completion);
-        if (auto_reply && !response_first && code != 1) enqueue(radio);
+        if (auto_reply && !response_first && code != 1 && !completion.status) enqueue(radio);
     }
     return ++next_id;
 }
@@ -364,6 +380,73 @@ static void p2_and_open(void)
     setenv("LPAC_CATSHARK_TERMINAL_CAPABILITY","1",1);
     assert(open_channel(NULL,aid,sizeof(aid)) == 7 && sends == 2);
 }
+static void split_select(void)
+{
+    static const uint8_t aid[] = {0xa0,0,0,5,0x59,0x10,0x10,0xff,0xff,0xff,0xff,0x89,0,0,1,0};
+    const int channels[] = {3, 7, 19};
+    const int classes[] = {3, 0x43, 0x4f};
+    for (size_t i = 0; i < sizeof(channels)/sizeof(channels[0]); i++) {
+        reset(OPEN-1); state.p2 = -1; auto_reply = TRUE;
+        allocated_channel = channels[i]; setenv("LPAC_CATSHARK_SPLIT_SELECT","1",1);
+        assert(open_channel(NULL,aid,sizeof(aid)) == channels[i] && sends == 2);
+        assert(history[0].code == OPEN && history[0].request.string[0] == 0);
+        assert(history[0].request.integers[1] == -1);
+        assert(history[1].code == TRANSMIT);
+        const struct apdu *select = (const struct apdu *)history[1].request.object;
+        assert(select->channel == channels[i] && select->cla == classes[i]);
+        assert(select->ins == 0xa4 && select->p1 == 4 && select->p2 == 0 && select->p3 == 16);
+        assert(history[1].request.hidl_length == 32);
+        assert(!strcmp(history[1].request.string,"A0000005591010FFFFFFFF8900000100"));
+        close_apdu(NULL,(uint8_t)(channels[i] == 19 ? 18 : 19));
+        assert(sends == 2 && state.channel == channels[i]);
+        close_apdu(NULL,channels[i]);
+        assert(sends == 3 && history[2].code == CLOSE && history[2].request.integers[1] == channels[i]);
+    }
+    reset(OPEN-1); auto_reply = TRUE;
+    setenv("LPAC_CATSHARK_SPLIT_SELECT","1",1);
+    io_status[0] = 0x6999; io_status_count = 1;
+    assert(open_channel(NULL,aid,sizeof(aid)) == -EIO && state.channel == -1 && sends == 3);
+    assert(history[2].code == CLOSE && history[2].request.integers[1] == 7);
+
+    reset(OPEN-1); auto_reply = TRUE;
+    setenv("LPAC_CATSHARK_SPLIT_SELECT","1",1);
+    io_status[0] = 0x6110; io_status[1] = 0x9000; io_status_count = 2;
+    assert(open_channel(NULL,aid,sizeof(aid)) == 7 && sends == 3);
+    const struct apdu *get_response = (const struct apdu *)history[2].request.object;
+    assert(history[2].code == TRANSMIT && get_response->channel == 7 && get_response->cla == 0x43);
+    assert(get_response->ins == 0xc0 && get_response->p1 == 0 && get_response->p2 == 0 && get_response->p3 == 0x10);
+    assert(history[2].request.hidl_length == 0);
+
+    reset(OPEN-1); auto_reply = TRUE;
+    setenv("LPAC_CATSHARK_SPLIT_SELECT","1",1);
+    io_status[0] = 0x6100; io_status_count = 1;
+    assert(open_channel(NULL,aid,sizeof(aid)) == -EIO && state.channel == -1);
+    assert(sends == 7 && history[6].code == CLOSE && history[6].request.integers[1] == 7);
+    for (unsigned i = 2; i < 6; i++) {
+        const struct apdu *get = (const struct apdu *)history[i].request.object;
+        assert(history[i].code == TRANSMIT && get->ins == 0xc0 && get->p3 == 0);
+    }
+    reset(OPEN-1); auto_reply = TRUE; allocated_channel = 20;
+    setenv("LPAC_CATSHARK_SPLIT_SELECT","1",1);
+    assert(open_channel(NULL,aid,sizeof(aid)) == -EIO && sends == 2 && state.channel == -1);
+    assert(history[1].code == CLOSE && history[1].request.integers[1] == 20);
+
+    reset(OPEN-1); auto_reply = TRUE; select_transport_failure = TRUE;
+    setenv("LPAC_CATSHARK_SPLIT_SELECT","1",1);
+    assert(open_channel(NULL,aid,sizeof(aid)) == -EIO && sends == 3 && state.channel == -1);
+    assert(history[2].code == CLOSE && history[2].request.integers[1] == 7);
+
+    const char *invalid[] = {"", "2", "true", "-1", " 1"};
+    for (size_t i = 0; i < sizeof(invalid)/sizeof(invalid[0]); i++) {
+        reset(OPEN-1); auto_reply = TRUE;
+        setenv("LPAC_CATSHARK_SPLIT_SELECT",invalid[i],1);
+        assert(open_channel(NULL,aid,sizeof(aid)) == -EINVAL && !sends);
+    }
+    reset(OPEN-1); auto_reply = TRUE;
+    setenv("LPAC_CATSHARK_SPLIT_SELECT","1",1);
+    setenv("LPAC_CATSHARK_TERMINAL_CAPABILITY","1",1);
+    assert(open_channel(NULL,aid,sizeof(aid)) == -EINVAL && !sends);
+}
 static void connection_and_transport(void)
 {
     reset(0); unsetenv("LPAC_CATSHARK_P2");
@@ -377,7 +460,7 @@ static void connection_and_transport(void)
 int main(void)
 {
     matching(); acknowledgements(); indication_and_burst_ack(); bad_structs(); bad_strings(); deadlines_and_death();
-    cleanup_ownership(); early_completion(); outgoing_and_decode(); p2_and_open(); connection_and_transport();
-    reset(0); puts("11 driver test groups passed");
+    cleanup_ownership(); early_completion(); outgoing_and_decode(); p2_and_open(); split_select(); connection_and_transport();
+    reset(0); puts("12 driver test groups passed");
     return 0;
 }
